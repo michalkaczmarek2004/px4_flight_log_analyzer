@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from src.preprocessing import align_signals, calculate_altitude, calculate_horizontal_speed
+from src.telemetry import primary_battery
 
 # Topics the metrics below need; pass to parser.load_topics to skip the rest.
 REQUIRED_TOPICS = ["vehicle_local_position", "vehicle_local_position_setpoint", "battery_status", "vehicle_status"]
@@ -29,8 +30,8 @@ def _last(series: pd.Series) -> float:
 
 def _rmse(error: pd.Series | np.ndarray) -> float:
     error = np.asarray(error, dtype=float)
-    error = error[~np.isnan(error)]
-    return float(np.sqrt(np.mean(error ** 2))) if len(error) else float("nan")
+    error = error[np.isfinite(error)]
+    return float(np.sqrt(np.mean(error**2))) if len(error) else float("nan")
 
 
 def calculate_duration(topics: dict[str, pd.DataFrame]) -> dict[str, float]:
@@ -41,6 +42,7 @@ def calculate_duration(topics: dict[str, pd.DataFrame]) -> dict[str, float]:
 
     status = topics.get("vehicle_status")
     if status is not None and len(status) >= 2 and "arming_state" in status:
+        status = status.sort_values("time_s", kind="stable").drop_duplicates("time_s", keep="last")
         t = status["time_s"].to_numpy()
         armed = status["arming_state"].to_numpy() == ARMING_STATE_ARMED
         # Each sample's state holds until the next sample.
@@ -75,8 +77,8 @@ def calculate_vertical_speed(local_pos: pd.DataFrame) -> dict[str, float]:
     """Vertical speed, positive up (V_up = -vz): max climb, max descent and mean absolute."""
     v_up = -local_pos["vz"]
     return {
-        "max_climb_rate_ms": float(v_up.max()),
-        "max_descent_rate_ms": float(-v_up.min()),
+        "max_climb_rate_ms": float(v_up.clip(lower=0).max()),
+        "max_descent_rate_ms": float((-v_up).clip(lower=0).max()),
         "mean_vertical_speed_ms": float(v_up.abs().mean()),
     }
 
@@ -84,7 +86,9 @@ def calculate_vertical_speed(local_pos: pd.DataFrame) -> dict[str, float]:
 def calculate_battery_stats(battery: pd.DataFrame) -> dict[str, float]:
     """Minimum voltage and how much battery was used."""
     # Drop samples before the battery driver reports a valid voltage.
-    battery = battery[battery["voltage_v"] > 0]
+    if "voltage_v" not in battery:
+        return {}
+    battery = battery[battery["voltage_v"] > 0].sort_values("time_s", kind="stable")
     if battery.empty:
         return {}
     voltage = battery["voltage_v"]
@@ -95,12 +99,16 @@ def calculate_battery_stats(battery: pd.DataFrame) -> dict[str, float]:
         "voltage_drop_v": _first(voltage) - float(voltage.min()),
     }
     # remaining / discharged_mah are -1 (or NaN after preprocessing) when unknown.
-    remaining = battery["remaining"][battery["remaining"] >= 0]
+    remaining = battery.get("remaining", pd.Series(dtype=float))
+    remaining = remaining[remaining >= 0]
     if len(remaining):
         result["remaining_start_pct"] = _first(remaining) * 100
         result["remaining_end_pct"] = _last(remaining) * 100
         result["battery_used_pct"] = (_first(remaining) - _last(remaining)) * 100
-    discharged = battery["discharged_mah"][battery["discharged_mah"] >= 0]
+    discharged = battery.get("discharged_mah", pd.Series(dtype=float))
+    discharged = discharged[discharged >= 0]
+    if "current_a" in battery and not (battery["current_a"] >= 0).any():
+        discharged = pd.Series(dtype=float)
     if len(discharged):
         result["discharged_mah"] = _last(discharged) - _first(discharged)
     return result
@@ -164,12 +172,16 @@ def compute_metrics(topics: dict[str, pd.DataFrame]) -> dict[str, float]:
     metrics = calculate_duration(topics)
     local_pos = topics.get("vehicle_local_position")
     if local_pos is not None and not local_pos.empty:
-        metrics |= calculate_altitude_stats(local_pos)
-        metrics |= calculate_speed_stats(local_pos)
-        metrics |= calculate_vertical_speed(local_pos)
+        if "z" in local_pos:
+            metrics |= calculate_altitude_stats(local_pos)
+        if {"vx", "vy"} <= set(local_pos):
+            metrics |= calculate_speed_stats(local_pos)
+        if "vz" in local_pos:
+            metrics |= calculate_vertical_speed(local_pos)
         setpoint = topics.get("vehicle_local_position_setpoint")
-        if setpoint is not None and len(setpoint) >= 2:
+        if setpoint is not None and len(setpoint) >= 2 and {"x", "y", "z"} <= set(setpoint) & set(local_pos):
             metrics |= calculate_position_error(setpoint, local_pos)
-    if "battery_status" in topics:
-        metrics |= calculate_battery_stats(topics["battery_status"])
+    battery = primary_battery(topics)
+    if battery is not None:
+        metrics |= calculate_battery_stats(battery[1])
     return metrics

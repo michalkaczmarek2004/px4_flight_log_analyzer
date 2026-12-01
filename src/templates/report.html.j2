@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Log Report</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface: #fcfcfb; --text: #0b0b0b; --text-2: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --border: rgba(11,11,11,0.10);
+    --critical: #d03b3b; --warning: #fab219; --good: #0ca30c; --info: #898781;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1160px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0; font-weight: 650; }
+  h2 { font-size: 17px; margin: 32px 0 12px; font-weight: 600; }
+  .sub { color: var(--text-2); margin: 4px 0 0; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 20px; }
+  .tile .label { color: var(--text-2); font-size: 12px; }
+  .tile .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tile .unit { color: var(--muted); font-size: 13px; margin-left: 2px; }
+  .verdict { margin-top: 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { color: var(--text-2); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .table-wrap { overflow-x: auto; }
+  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 999px;
+           font-size: 12px; font-weight: 600; white-space: nowrap; border: 1px solid var(--border); background: var(--surface); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .critical .dot { background: var(--critical); } .warning .dot { background: var(--warning); }
+  .info .dot { background: var(--info); }
+  .passed .dot { background: var(--good); } .anomaly .dot { background: var(--warning); }
+  .unavailable .dot, .not_applicable .dot { background: transparent; border: 1.5px solid var(--muted); }
+  .error .dot { background: var(--critical); }
+  .notes { margin: 4px 0 0; padding-left: 18px; color: var(--text-2); font-size: 13px; }
+  .chart { margin-bottom: 16px; padding: 8px; }
+  .finding { padding: 8px 0; border-bottom: 1px solid var(--grid); }
+
+  .muted { color: var(--muted); }
+  details summary { cursor: pointer; color: var(--text-2); font-weight: 600; margin: 8px 0; }
+  pre { background: var(--page); border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow-x: auto; font-size: 12px; }
+  .empty { color: var(--text-2); padding: 12px 0; }
+  .kv td:first-child { color: var(--text-2); width: 220px; }
+</style>
+</head>
+<body>
+<main>
+{% set s = report.summary %}
+{% set m = report.metadata %}
+<header>
+  <h1>Flight log analysis — {{ m.file }}</h1>
+  <p class="sub">{{ m.hardware }} · PX4 {{ m.firmware }} · generated {{ report.generated_at }}</p>
+</header>
+
+<section class="card verdict" aria-label="Summary">
+  {% if s.overall == "critical" %}<span class="badge critical"><span class="dot"></span>Critical anomalies</span>
+  {% elif s.overall == "warning" %}<span class="badge warning"><span class="dot"></span>Warnings</span>
+  {% elif s.overall == "incomplete" %}<span class="badge error"><span class="dot"></span>Analysis incomplete</span>
+  {% elif s.overall == "insufficient data" %}<span class="badge unavailable"><span class="dot"></span>Insufficient data</span>
+  {% else %}<span class="badge passed"><span class="dot"></span>No anomalies</span>{% endif %}
+  <span>{{ s.anomalies_by_severity.critical }} critical · {{ s.anomalies_by_severity.warning }} warning ·
+    {{ s.anomalies_by_severity.info }} informational events</span>
+  <span class="muted">{{ s.detectors_evaluated }} of {{ s.detectors_total }} checks evaluated</span>
+  {% if s.analysis_incomplete %}<strong>Some checks failed or input data is incomplete; review data quality.</strong>{% endif %}
+</section>
+
+{% set mt = report.metrics %}
+<div class="tiles">
+  {% for key in ["log_duration_s", "armed_time_s", "altitude_range_m", "max_horizontal_speed_ms", "horizontal_rmse_m", "voltage_min_v"] %}
+    {% if key in mt %}
+    <div class="card tile"><div class="label">{{ mt[key].label }}</div>
+      <div class="value">{{ mt[key].value | fmt(1) }}<span class="unit">{{ mt[key].unit }}</span></div></div>
+    {% endif %}
+  {% endfor %}
+</div>
+
+<h2>Anomalies</h2>
+{% set serious = report.anomalies | rejectattr("severity", "equalto", "info") | list %}
+{% set infos = report.anomalies | selectattr("severity", "equalto", "info") | list %}
+<div class="card">
+  {% if serious %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Severity</th><th class="num">Time (s)</th><th>Check</th><th>Event</th><th class="num">Measured</th><th class="num">Threshold</th></tr></thead>
+    <tbody>
+    {% for a in serious %}
+      <tr>
+        <td><span class="badge {{ a.severity }}"><span class="dot"></span>{{ a.severity }}</span></td>
+        <td class="num">{{ a.start_s | fmt(2) }}{% if a.end_s != a.start_s %}–{{ a.end_s | fmt(2) }}{% endif %}</td>
+        <td>{{ a.detector | replace("_", " ") }}</td>
+        <td><strong>{{ a.title }}</strong><br><span class="muted">{{ a.description }}</span>
+          {% if a.evidence %}<details><summary>Evidence · {{ a.topic }}</summary><pre>{{ a.evidence | tojson(indent=2) }}</pre></details>{% endif %}</td>
+        <td class="num">{{ a.measured | fmt(2) }} {{ a.unit }}</td>
+        <td class="num">{{ a.threshold | fmt(2) }} {{ a.unit if a.threshold is not none else "" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No warning or critical anomalies in the {{ s.detectors_evaluated }} checks that could be evaluated.
+    {% if s.detectors_evaluated < s.detectors_total %}See “Checks” for those that could not be evaluated.{% endif %}</p>
+  {% endif %}
+  {% if infos %}
+  <details><summary>Informational events ({{ infos | length }})</summary>
+    <div class="table-wrap"><table>
+      <thead><tr><th class="num">Time (s)</th><th>Check</th><th>Event</th></tr></thead>
+      <tbody>{% for a in infos %}
+        <tr><td class="num">{{ a.start_s | fmt(2) }}{% if a.end_s != a.start_s %}–{{ a.end_s | fmt(2) }}{% endif %}</td>
+            <td>{{ a.detector | replace("_", " ") }}</td><td>{{ a.title }} — <span class="muted">{{ a.description }}</span></td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+  </details>
+  {% endif %}
+</div>
+
+<h2>Checks</h2>
+<div class="card table-wrap"><table>
+  <thead><tr><th>Check</th><th>Status</th><th>Result</th></tr></thead>
+  <tbody>
+  {% for d in report.detectors %}
+    <tr>
+      <td>{{ d.title }}</td>
+      <td><span class="badge {{ d.status }}"><span class="dot"></span>{{ d.status | replace("_", " ") }}</span></td>
+      <td>{{ d.summary }}
+        {% if d.notes %}<ul class="notes">{% for n in d.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+
+{% if report.flight_review %}
+<h2>Flight findings and recommendations</h2>
+<div class="card">
+  {% for section in report.flight_review %}
+  <details class="finding">
+    <summary>{{ section.title }}</summary>
+    <table class="kv"><tbody>
+      <tr><td>Observation</td><td>{{ section.observation }}</td></tr>
+      <tr><td>What to check</td><td>{{ section.recommendation }}</td></tr>
+    </tbody></table>
+  </details>
+  {% endfor %}
+  <p class="muted">Flight-specific review. Possible causes require confirmation.</p>
+</div>
+{% endif %}
+
+<h2>Troubleshooting guidance</h2>
+<div class="card">
+{% for a in report.recommendations %}
+<details class="finding"><summary>{{ a.title }} · {{ a.topic }}</summary>
+  <table class="kv"><tbody>
+    <tr><td>Evidence</td><td>{{ a.summary }} {{ a.symptom }}.
+      Listed interval span: {{ a.first_s | fmt }}–{{ a.last_s | fmt }} s; combined duration: {{ a.duration_s | fmt }} s.
+      {% if a.count_is_lower_bound %}Event list capped: the count is a lower bound.{% endif %}</td></tr>
+    <tr><td>Possible causes</td><td>{{ a.possible_causes }}</td></tr>
+    <tr><td>What to check</td><td><ul>{% for check in a.checks %}<li>{{ check }}</li>{% endfor %}</ul></td></tr>
+  </tbody></table>
+  <p class="muted">{{ a.caution }} {% if a.source %}<a href="{{ a.source }}">PX4 documentation</a>{% endif %}</p>
+</details>
+{% else %}<p>No warning events requiring troubleshooting guidance.</p>{% endfor %}
+</div>
+
+<h2>Telemetry</h2>
+<p class="muted">Yellow intervals show detected events. Light green bands show each covered signal's normal range
+in this flight plus a {{ (report.configuration.thresholds.expected_ranges.tolerance_fraction * 100) | fmt(0) }}% tolerance. Red boxes labelled “Anomaly” frame only
+outstanding data: sustained values outside that band. They surround the affected signal on its own panel, not the entire chart.
+Data errors alone do not create red boxes.</p>
+<details class="card"><summary>Normal ranges and anomaly criteria</summary>
+<p>Normal range = the {{ report.configuration.thresholds.expected_ranges.normal_percentiles[0] | fmt(1) }}th–{{ report.configuration.thresholds.expected_ranges.normal_percentiles[1] | fmt(1) }}th percentile of the
+signal's in-flight samples in this log. It is widened by the tolerance × band width (each signal has a minimum width so
+near-constant signals do not flag noise). Where a configured engineering limit exists (tracking error, vibration on PX4 1.13+,
+GNSS eph), the band is also capped by that limit + the same tolerance, so a flight that is bad throughout cannot define its own normal.</p>
+<p>Median smoothing: {{ report.configuration.thresholds.expected_ranges.smoothing_window_s }} s;
+minimum duration: {{ report.configuration.thresholds.expected_ranges.min_duration_s }} s;
+minimum samples: {{ report.configuration.thresholds.expected_ranges.min_samples }}. Gaps, invalid samples and ground periods break evidence.
+Signals without a range rule get no red boxes, and the absence of a box does not prove the aircraft is healthy.</p>
+<a href="https://docs.px4.io/main/en/log/flight_review">PX4 Flight Review guidance</a>
+{% if report.normal_ranges %}
+<table><thead><tr><th>Signal</th><th>Chart</th><th>Normal range</th><th>Accepted with tolerance</th><th>Configured limit</th><th>Outstanding intervals</th></tr></thead><tbody>
+{% for b in report.normal_ranges %}{% set hits = report.expected_range_anomalies | selectattr("chart", "equalto", b.chart) | selectattr("field", "equalto", b.field) | list %}
+<tr><td>{{ b.field }}</td><td>{{ b.chart }}</td>
+<td>{% if b.normal_low is not none %}{{ b.normal_low | fmt }} … {{ b.normal_high | fmt }} {{ b.unit }}{% else %}too few samples{% endif %}</td>
+<td>{{ b.lower_limit | fmt if b.lower_limit is not none else "—" }} … {{ b.upper_limit | fmt if b.upper_limit is not none else "—" }} {{ b.unit }}</td>
+<td>{% if b.base_limit is not none %}{{ b.base_limit | fmt }} {{ b.unit }}{% else %}—{% endif %}</td>
+<td>{{ hits | length }}</td></tr>{% endfor %}
+</tbody></table>{% endif %}
+{% if report.expected_range_anomalies %}
+<table><thead><tr><th>Signal</th><th>Time (s)</th><th>Direction</th><th>Accepted limit</th><th>Peak</th><th>Beyond limit</th><th>Limit source</th></tr></thead><tbody>
+{% for a in report.expected_range_anomalies %}<tr><td>{{ a.field }}</td><td>{{ a.start_s | fmt }}–{{ a.end_s | fmt }}</td><td>{{ a.direction }}</td>
+<td>{{ a.effective_limit | fmt }} {{ a.unit }}</td><td>{{ a.peak | fmt }} {{ a.unit }}</td><td>{{ a.exceedance | fmt }} {{ a.unit }}</td><td>{{ a.reason }}</td></tr>{% endfor %}
+</tbody></table>{% else %}<p>No outstanding data outside the normal ranges.</p>{% endif %}</details>
+{% if charts %}
+  {% for c in charts %}<div class="card chart">{{ c.html | safe }}</div>{% endfor %}
+{% else %}<div class="card"><p class="empty">No charts: the required topics were not logged.</p></div>{% endif %}
+
+<h2>Flight metrics</h2>
+<div class="card table-wrap">
+  {% if mt %}
+  <table class="kv"><tbody>
+    {% for key, v in mt.items() %}<tr><td>{{ v.label }}</td><td class="num">{{ v.value | fmt(2 if v.unit else 0) }} {{ v.unit }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% else %}<p class="empty">No metrics could be computed.</p>{% endif %}
+</div>
+
+<h2>Data quality</h2>
+{% set dq = report.data_quality %}
+<div class="card">
+  <h3 style="margin:0 0 8px;font-size:15px">Validation</h3>
+  {% if dq.validation_issues %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Severity</th><th>Topic</th><th>Check</th><th>Issue</th></tr></thead>
+    <tbody>{% for i in dq.validation_issues %}
+      <tr><td>{{ i.severity }}</td><td>{{ i.topic }}</td><td>{{ i.check }}</td><td>{{ i.message }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No validation issues.</p>{% endif %}
+
+  <h3 style="margin:20px 0 8px;font-size:15px">Masked samples (set to NaN, rows kept)</h3>
+  {% if dq.masked_samples %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Topic</th><th>Field</th><th>Reason</th><th class="num">Samples</th></tr></thead>
+    <tbody>{% for x in dq.masked_samples %}
+      <tr><td>{{ x.topic }}</td><td>{{ x.field }}</td><td>{{ x.reason }}</td><td class="num">{{ x.samples }} / {{ x.of }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">Nothing masked.</p>{% endif %}
+
+  {% if dq.sample_rates %}
+  <h3 style="margin:20px 0 8px;font-size:15px">Sample rates</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Topic</th><th class="num">Samples</th><th class="num">Nominal Hz</th><th class="num">Mean Hz</th><th class="num">Max interval (s)</th><th class="num">Regular</th></tr></thead>
+    <tbody>{% for r in dq.sample_rates %}
+      <tr><td>{{ r.topic }}</td><td class="num">{{ r.samples | fmt(0) }}</td><td class="num">{{ r.nominal_rate_hz | fmt(1) }}</td>
+          <td class="num">{{ r.mean_rate_hz | fmt(1) }}</td><td class="num">{{ r.max_interval_s | fmt(3) }}</td>
+          <td class="num">{{ r.regularity_pct | fmt(1) }}%</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+</div>
+
+<h2>Flight metadata</h2>
+<div class="card table-wrap"><table class="kv"><tbody>
+  <tr><td>File</td><td>{{ m.file }}</td></tr>
+  <tr><td>Hardware</td><td>{{ m.hardware }}</td></tr>
+  <tr><td>Firmware</td><td>{{ m.firmware }}</td></tr>
+  <tr><td>System</td><td>{{ m.system }}</td></tr>
+  <tr><td>UTC start</td><td>{{ m.utc_start or "unknown (no GPS time in log)" }}</td></tr>
+  <tr><td>Log duration</td><td>{{ m.duration_s | fmt(1) }} s</td></tr>
+  <tr><td>Logging dropouts</td><td>{{ m.dropouts | length }}</td></tr>
+  <tr><td>PX4 messages</td><td>{{ m.message_count }}</td></tr>
+</tbody></table>
+{% if m.messages %}
+<details><summary>PX4 messages ({{ m.messages | length }})</summary>
+  <table><thead><tr><th class="num">Time (s)</th><th>Level</th><th>Message</th></tr></thead><tbody>
+  {% for msg in m.messages %}<tr><td class="num">{{ msg.time_s | fmt(2) }}</td><td>{{ msg.level }}</td><td>{{ msg.text }}</td></tr>{% endfor %}
+  </tbody></table>
+</details>
+{% endif %}
+</div>
+
+<h2>Limitations</h2>
+<div class="card"><ul class="notes" style="color:inherit;font-size:14px">
+  {% for l in report.limitations %}<li>{{ l }}</li>{% endfor %}
+</ul></div>
+
+<h2>Configuration</h2>
+<div class="card">
+  <p class="muted" style="margin-top:0">Thresholds file: {{ report.configuration.thresholds_file or "none (built-in defaults)" }}</p>
+  <pre>{{ config_yaml }}</pre>
+</div>
+</main>
+</body>
+</html>

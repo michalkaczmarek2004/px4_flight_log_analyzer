@@ -70,9 +70,28 @@ def _dropouts(ulog: ULog) -> list[dict[str, float]]:
     for dropout in ulog.dropouts:
         merged[dropout.timestamp] = merged.get(dropout.timestamp, 0.0) + dropout.duration / 1e3
     return [
-        {"time_s": (ts - ulog.start_timestamp) / 1e6, "duration_s": duration}
-        for ts, duration in sorted(merged.items())
+        {"time_s": (ts - ulog.start_timestamp) / 1e6, "duration_s": duration} for ts, duration in sorted(merged.items())
     ]
+
+
+def _utc_start(ulog: ULog) -> str | None:
+    """Infer UTC from a valid GNSS clock. time_ref_utc is a timezone offset, not a date."""
+    for dataset in ulog.data_list:
+        if dataset.name not in ("sensor_gps", "vehicle_gps_position"):
+            continue
+        data = dataset.data
+        if "time_utc_usec" not in data:
+            continue
+        valid = data["time_utc_usec"] > 1_000_000_000_000_000  # reject unset/implausible dates
+        if "fix_type" in data:
+            valid &= (data["fix_type"] >= 3) & (data["fix_type"] <= 6)
+        indices = valid.nonzero()[0]
+        if len(indices):
+            i = indices[0]
+            relative = int(data["timestamp_time_relative"][i]) if "timestamp_time_relative" in data else 0
+            utc_us = int(data["time_utc_usec"][i]) - (int(data["timestamp"][i]) + relative - ulog.start_timestamp)
+            return pd.Timestamp(utc_us, unit="us", tz="UTC").isoformat()
+    return None
 
 
 def load_log(path: str | Path, topics: list[str] | None = None) -> tuple[dict[str, pd.DataFrame], dict]:
@@ -83,20 +102,24 @@ def load_log(path: str | Path, topics: list[str] | None = None) -> tuple[dict[st
     """
     ulog = _open(path, topics)
     info = ulog.msg_info_dict
-    utc_us = info.get("time_ref_utc")
     metadata = {
         "file": Path(path).name,
         "start_us": int(ulog.start_timestamp),
         "duration_s": (ulog.last_timestamp - ulog.start_timestamp) / 1e6,
+        "duration_scope": "all_topics" if topics is None else "loaded_topics",
         "hardware": str(info.get("ver_hw", "unknown")),
         "firmware": _firmware_version(info),
         "system": str(info.get("sys_name", "unknown")),
-        "utc_start": (
-            pd.Timestamp(int(utc_us), unit="us", tz="UTC").isoformat() if utc_us else None
-        ),
+        "utc_start": _utc_start(ulog),
+        "utc_offset_s": info.get("time_ref_utc"),
+        "file_corruption": bool(ulog.file_corruption),
         "dropouts": _dropouts(ulog),
         "messages": [
-            {"time_s": (m.timestamp - ulog.start_timestamp) / 1e6, "level": m.log_level_str(), "text": m.message.strip()}
+            {
+                "time_s": (m.timestamp - ulog.start_timestamp) / 1e6,
+                "level": m.log_level_str(),
+                "text": m.message.strip(),
+            }
             for m in ulog.logged_messages
         ],
     }
@@ -123,16 +146,18 @@ def list_topics(topics: dict[str, pd.DataFrame]) -> pd.DataFrame:
         start = float(df["time_s"].iloc[0]) if n else float("nan")
         end = float(df["time_s"].iloc[-1]) if n else float("nan")
         duration = end - start if n else 0.0
-        rows.append({
-            "topic": df.attrs["topic"],
-            "instance": df.attrs["instance"],
-            "category": category(df.attrs["topic"]),
-            "samples": n,
-            "fields": len(df.columns) - 2,  # without time_s and timestamp
-            "start_s": start,
-            "end_s": end,
-            "duration_s": duration,
-            "rate_hz": (n - 1) / duration if duration > 0 else float("nan"),
-        })
+        rows.append(
+            {
+                "topic": df.attrs["topic"],
+                "instance": df.attrs["instance"],
+                "category": category(df.attrs["topic"]),
+                "samples": n,
+                "fields": len(df.columns) - 2,  # without time_s and timestamp
+                "start_s": start,
+                "end_s": end,
+                "duration_s": duration,
+                "rate_hz": (n - 1) / duration if duration > 0 else float("nan"),
+            }
+        )
     columns = ["topic", "instance", "category", "samples", "fields", "start_s", "end_s", "duration_s", "rate_hz"]
     return pd.DataFrame(rows, columns=columns).sort_values(["topic", "instance"], ignore_index=True)

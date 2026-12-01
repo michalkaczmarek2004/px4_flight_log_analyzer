@@ -12,12 +12,23 @@ import pandas as pd
 import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from src.anomalies import ANOMALY, CRITICAL, ERROR as DETECTOR_ERROR, INFO as INFO_EVENT, NOT_APPLICABLE, PASSED, \
-    UNAVAILABLE, WARNING as WARNING_EVENT, DetectorResult, all_anomalies
+from src.anomalies import (
+    ANOMALY,
+    CRITICAL,
+    ERROR as DETECTOR_ERROR,
+    INFO as INFO_EVENT,
+    NOT_APPLICABLE,
+    PASSED,
+    UNAVAILABLE,
+    WARNING as WARNING_EVENT,
+    DetectorResult,
+    all_anomalies,
+)
 from src.px4_topics import UNKNOWN
+from src.advice import build_advice
 from src.validation import ERROR, INFO, WARNING, Issue
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 METRIC_LABELS = {
@@ -54,7 +65,8 @@ GENERAL_LIMITATIONS = [
     "Local height is H = -z relative to the EKF origin, which is not necessarily the takeoff point or the ground.",
     "Thresholds are generic defaults unless a config file says otherwise; tune them for the airframe and mission.",
     "Detectors report signals that coincide with an event as evidence only; root causes are not inferred.",
-    "Tracking errors are evaluated only where PX4 published a valid setpoint for that axis, in flight.",
+    "Tracking anomaly detectors use the configured flight-phase filter; summary metrics and plots cover the recording.",
+    "Battery summary metrics use the first measured pack; battery detectors inspect every measured pack.",
     "Charts are downsampled for display (min/max per bucket, so peaks are kept); metrics use all samples.",
 ]
 
@@ -64,6 +76,7 @@ CHART_ORDER = ["altitude", "velocity", "position", "tracking_error", "attitude",
 # ---------------------------------------------------------------------------
 # Console
 # ---------------------------------------------------------------------------
+
 
 def print_topics(summary: pd.DataFrame) -> None:
     """Print the table from parser.list_topics."""
@@ -114,7 +127,9 @@ def print_metrics(metrics: dict[str, float]) -> None:
 def print_sample_rates(rates: pd.DataFrame) -> None:
     """Print the table from metrics.compute_sample_rates."""
     print("Sample rates:")
-    print(f"  {'topic':<34} {'samples':>8} {'mean_hz':>8} {'nominal_hz':>10} {'max_gap_s':>9} {'jitter_s':>9} {'regular':>8}")
+    print(
+        f"  {'topic':<34} {'samples':>8} {'mean_hz':>8} {'nominal_hz':>10} {'max_gap_s':>9} {'jitter_s':>9} {'regular':>8}"
+    )
     for name, row in rates.iterrows():
         print(
             f"  {name:<34} {row['samples']:>8.0f} {row.get('mean_rate_hz', float('nan')):>8.1f} "
@@ -130,12 +145,15 @@ def print_anomalies(results: list[DetectorResult]) -> None:
         for anomaly in result.anomalies:
             if anomaly.severity != INFO_EVENT:
                 detail = f": {anomaly.description[:90]}" if anomaly.topic == "logged_messages" else ""
-                print(f"      {anomaly.severity:<8} t={anomaly.start_s:.2f}-{anomaly.end_s:.2f} s  {anomaly.title}{detail}")
+                print(
+                    f"      {anomaly.severity:<8} t={anomaly.start_s:.2f}-{anomaly.end_s:.2f} s  {anomaly.title}{detail}"
+                )
 
 
 # ---------------------------------------------------------------------------
 # Report data (JSON)
 # ---------------------------------------------------------------------------
+
 
 def json_safe(value):
     """Recursively convert numpy / pandas values to JSON types; NaN and inf become None."""
@@ -171,23 +189,39 @@ def _data_quality(issues: list[Issue], topics: dict[str, pd.DataFrame], sample_r
         "validation_issues": [vars(i) for i in issues],
         "masked_samples": masked,
         "dropped_zero_timestamps": invalid_timestamps,
+        "removed_duplicate_timestamps": {
+            key: df.attrs["duplicate_timestamps"] for key, df in topics.items() if df.attrs.get("duplicate_timestamps")
+        },
         "sample_rates": rates,
         "topics_analysed": sorted(topics),
     }
 
 
-def build_report(metadata: dict, metrics: dict[str, float], results: list[DetectorResult],
-                 issues: list[Issue], topics: dict[str, pd.DataFrame], thresholds: dict,
-                 config_path: str | None = None, sample_rates: pd.DataFrame | None = None) -> dict:
+def build_report(
+    metadata: dict,
+    metrics: dict[str, float],
+    results: list[DetectorResult],
+    issues: list[Issue],
+    topics: dict[str, pd.DataFrame],
+    thresholds: dict,
+    config_path: str | None = None,
+    sample_rates: pd.DataFrame | None = None,
+) -> dict:
     """Everything the HTML and JSON reports contain, as JSON-safe data."""
     anomalies = all_anomalies(results)
     severities = {s: sum(a.severity == s for a in anomalies) for s in (CRITICAL, WARNING_EVENT, INFO_EVENT)}
-    statuses = {s: sum(r.status == s for r in results) for s in (PASSED, ANOMALY, NOT_APPLICABLE, UNAVAILABLE, DETECTOR_ERROR)}
+    statuses = {
+        s: sum(r.status == s for r in results) for s in (PASSED, ANOMALY, NOT_APPLICABLE, UNAVAILABLE, DETECTOR_ERROR)
+    }
     evaluated = statuses[PASSED] + statuses[ANOMALY]
     if severities[CRITICAL]:
         overall = "critical"
     elif severities[WARNING_EVENT]:
         overall = "warning"
+    elif statuses[DETECTOR_ERROR] or any(i.severity == ERROR for i in issues):
+        overall = "incomplete"
+    elif evaluated == 0:
+        overall = "insufficient data"
     else:
         overall = "no anomalies"
 
@@ -195,31 +229,48 @@ def build_report(metadata: dict, metrics: dict[str, float], results: list[Detect
     for result in results:
         if result.status in (UNAVAILABLE, NOT_APPLICABLE, DETECTOR_ERROR):
             limitations.append(f"{result.title}: not evaluated ({result.status.replace('_', ' ')}) - {result.summary}")
-    if overall == "no anomalies" and evaluated < len(results):
-        limitations.append(f"'No anomalies' covers only the {evaluated} of {len(results)} checks that could be evaluated.")
+    if evaluated < len(results):
+        limitations.append(
+            f"Only {evaluated} of {len(results)} checks could be evaluated; missing checks do not imply healthy flight."
+        )
 
     messages = metadata.get("messages", [])
     report = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "metadata": {**{k: v for k, v in metadata.items() if k != "messages"}, "message_count": len(messages),
-                     "messages": messages},
+        "metadata": {
+            **{k: v for k, v in metadata.items() if k != "messages"},
+            "message_count": len(messages),
+            "messages": messages,
+        },
         "summary": {
             "overall": overall,
             "anomalies_by_severity": severities,
             "detectors_by_status": statuses,
             "detectors_evaluated": evaluated,
             "detectors_total": len(results),
+            "analysis_incomplete": statuses[DETECTOR_ERROR] > 0 or any(i.severity == ERROR for i in issues),
         },
         "metrics": {
-            key: {"value": value, "label": METRIC_LABELS.get(key, (key, ""))[0], "unit": METRIC_LABELS.get(key, (key, ""))[1]}
+            key: {
+                "value": value,
+                "label": METRIC_LABELS.get(key, (key, ""))[0],
+                "unit": METRIC_LABELS.get(key, (key, ""))[1],
+            }
             for key, value in metrics.items()
         },
         "anomalies": [vars(a) for a in anomalies],
+        "recommendations": build_advice(results),
         "detectors": [
-            {"name": r.name, "title": r.title, "status": r.status, "summary": r.summary, "notes": r.notes,
-             "anomaly_count": sum(a.severity != INFO_EVENT for a in r.anomalies),
-             "info_count": sum(a.severity == INFO_EVENT for a in r.anomalies)}
+            {
+                "name": r.name,
+                "title": r.title,
+                "status": r.status,
+                "summary": r.summary,
+                "notes": r.notes,
+                "anomaly_count": sum(a.severity != INFO_EVENT for a in r.anomalies),
+                "info_count": sum(a.severity == INFO_EVENT for a in r.anomalies),
+            }
             for r in results
         ],
         "data_quality": _data_quality(issues, topics, sample_rates),
@@ -236,9 +287,28 @@ def write_json(report: dict, path: str | Path) -> Path:
     return path
 
 
+def load_review_notes(path: str | Path, metadata: dict) -> list[dict]:
+    """Load explicit flight-specific observations, bound to the log name and start time."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("file") != metadata.get("file")
+        or data.get("start_us") != metadata.get("start_us")
+    ):
+        raise ValueError("Review notes do not match the input log")
+    sections = data.get("sections")
+    if not isinstance(sections, list) or not all(
+        isinstance(s, dict) and all(isinstance(s.get(key), str) for key in ("title", "observation", "recommendation"))
+        for s in sections
+    ):
+        raise ValueError("Review notes require sections with title, observation and recommendation")
+    return sections
+
+
 # ---------------------------------------------------------------------------
 # HTML
 # ---------------------------------------------------------------------------
+
 
 def _fmt(value, digits: int = 2) -> str:
     if value is None:
@@ -255,15 +325,19 @@ def write_html(report: dict, figures: dict, path: str | Path) -> Path:
     charts = []
     ordered = [k for k in CHART_ORDER if k in figures] + [k for k in figures if k not in CHART_ORDER]
     for i, key in enumerate(ordered):
-        charts.append({
-            "key": key,
-            "html": figures[key].to_html(full_html=False, include_plotlyjs=(i == 0),
-                                         config={"displaylogo": False, "responsive": True}),
-        })
+        charts.append(
+            {
+                "key": key,
+                "html": figures[key].to_html(
+                    full_html=False, include_plotlyjs=(i == 0), config={"displaylogo": False, "responsive": True}
+                ),
+            }
+        )
     env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), autoescape=select_autoescape(["html", "j2"]))
     env.filters["fmt"] = _fmt
     html = env.get_template("report.html.j2").render(
-        report=report, charts=charts,
+        report=report,
+        charts=charts,
         config_yaml=yaml.safe_dump(report["configuration"]["thresholds"], sort_keys=False),
     )
     path.write_text(html, encoding="utf-8")

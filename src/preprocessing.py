@@ -45,10 +45,13 @@ def calculate_relative_time(topics: dict[str, pd.DataFrame], t0_us: int | None =
         if len(starts) == 1:
             t0_us = starts.pop()
         else:
-            firsts = [int(df["timestamp"][df["timestamp"] > 0].min()) for df in topics.values() if (df["timestamp"] > 0).any()]
+            firsts = [
+                int(df["timestamp"][df["timestamp"] > 0].min()) for df in topics.values() if (df["timestamp"] > 0).any()
+            ]
             if not firsts:
-                return {name: df.copy() for name, df in topics.items()}
-            t0_us = min(firsts)
+                t0_us = 0
+            else:
+                t0_us = min(firsts)
 
     result = {}
     for name, df in topics.items():
@@ -81,20 +84,27 @@ def quaternion_to_euler(df: pd.DataFrame, prefix: str = "q") -> pd.DataFrame:
     Args:
         prefix: column prefix, "q" for vehicle_attitude or "q_d" for vehicle_attitude_setpoint.
     """
-    w, x, y, z = (df[f"{prefix}[{i}]"].to_numpy(dtype=float) for i in range(4))
-    roll = np.arctan2(2 * (w * x + y * z), 1 - 2 * (x ** 2 + y ** 2))
+    q = df[[f"{prefix}[{i}]" for i in range(4)]].to_numpy(dtype=float)
+    norm = np.linalg.norm(q, axis=1)
+    q = np.divide(q, norm[:, None], out=np.full_like(q, np.nan), where=(np.isfinite(norm) & (norm > 1e-8))[:, None])
+    w, x, y, z = q.T
+    roll = np.arctan2(2 * (w * x + y * z), 1 - 2 * (x**2 + y**2))
     pitch = np.arcsin(np.clip(2 * (w * y - z * x), -1, 1))
-    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y ** 2 + z ** 2))
+    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y**2 + z**2))
     return pd.DataFrame(
-        {"time_s": df["time_s"].to_numpy(), "roll_deg": np.degrees(roll),
-         "pitch_deg": np.degrees(pitch), "yaw_deg": np.degrees(yaw)},
+        {
+            "time_s": df["time_s"].to_numpy(),
+            "roll_deg": np.degrees(roll),
+            "pitch_deg": np.degrees(pitch),
+            "yaw_deg": np.degrees(yaw),
+        },
         index=df.index,
     )
 
 
 def _sorted_unique_time(df: pd.DataFrame) -> pd.DataFrame:
     # Repeated timestamps: the later sample is the newest value for that instant.
-    return df.sort_values("time_s", kind="stable").drop_duplicates("time_s", keep="last")
+    return df[np.isfinite(df["time_s"])].sort_values("time_s", kind="stable").drop_duplicates("time_s", keep="last")
 
 
 def align_signals(
@@ -140,11 +150,16 @@ def align_signals(
     req = _sorted_unique_time(requested)
     meas = measured.sort_values("time_s", kind="stable")
     t_req = req["time_s"].to_numpy()
-    if len(t_req) < 2:
-        raise ValueError("requested topic needs at least 2 samples to align")
-
     if max_age_s is None:
-        max_age_s = MAX_AGE_FACTOR * float(np.median(np.diff(t_req)))
+        max_age_s = MAX_AGE_FACTOR * float(np.median(np.diff(t_req))) if len(t_req) > 1 else 0.0
+    if max_age_s < 0 or not np.isfinite(max_age_s):
+        raise ValueError("max_age_s must be finite and non-negative")
+
+    if not len(t_req):
+        columns = ["time_s", "requested_age_s"] + [
+            f"{name}_{suffix}" for name in pairs for suffix in ("requested", "measured", "error")
+        ]
+        return pd.DataFrame(columns=columns, dtype=float)
 
     overlap = (meas["time_s"] >= t_req[0]) & (meas["time_s"] <= t_req[-1])
     meas = meas[overlap]
@@ -168,7 +183,7 @@ def align_signals(
         if method == "hold":
             value = v[i]
         else:
-            value = v[i] + (v[nxt] - v[i]) * frac
+            value = np.where(age == 0, v[i], v[i] + (v[nxt] - v[i]) * frac)
         value = np.where(usable, value, np.nan)
         measured_values = meas[meas_col].to_numpy(dtype=float)
         out[f"{name}_requested"] = value
@@ -213,6 +228,14 @@ def filter_invalid_samples(df: pd.DataFrame, topic: str | None = None) -> pd.Dat
     for column in out.select_dtypes(include="number").columns:
         if column in skip:
             continue
+        if (
+            topic == "battery_status"
+            and column == "discharged_mah"
+            and "current_a" in df
+            and (df["current_a"] == -1).all()
+        ):
+            mask(column, pd.Series(True, index=out.index), "current measurement unavailable")
+            continue
         values = out[column].astype(float)
         if column not in INF_MEANS_NO_LIMIT:
             mask(column, pd.Series(np.isinf(values), index=out.index), "inf")
@@ -228,7 +251,7 @@ def filter_invalid_samples(df: pd.DataFrame, topic: str | None = None) -> pd.Dat
     for flag, columns in flags.items():
         if flag not in df.columns:
             continue
-        invalid = df[flag] == 0
+        invalid = out[flag] != 1
         for column in columns:
             if column in out.columns:
                 mask(column, invalid, f"{flag}=0")
@@ -241,7 +264,12 @@ def filter_invalid_samples(df: pd.DataFrame, topic: str | None = None) -> pd.Dat
 def preprocess(topics: dict[str, pd.DataFrame], t0_us: int | None = None) -> dict[str, pd.DataFrame]:
     """Standard pipeline: common time axis, invalid samples masked, derived signals added."""
     topics = calculate_relative_time(topics, t0_us)
-    topics = {name: filter_invalid_samples(df) for name, df in topics.items()}
+    clean = {}
+    for name, df in topics.items():
+        ordered = _sorted_unique_time(df)
+        ordered.attrs["duplicate_timestamps"] = len(df) - len(ordered)
+        clean[name] = filter_invalid_samples(ordered, df.attrs.get("topic", name))
+    topics = clean
     if "vehicle_local_position" in topics:
         local_pos = topics["vehicle_local_position"]
         if "z" in local_pos.columns:

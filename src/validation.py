@@ -16,9 +16,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-ERROR = "ERROR"      # data is unusable for the metrics that depend on it
+from src.telemetry import instances
+
+ERROR = "ERROR"  # data is unusable for the metrics that depend on it
 WARNING = "WARNING"  # data is usable but results may be inaccurate
-INFO = "INFO"        # worth knowing, not a problem by itself
+INFO = "INFO"  # worth knowing, not a problem by itself
 
 
 @dataclass
@@ -95,14 +97,14 @@ FIELD_SPECS: dict[str, dict[str, Field]] = {
 }
 
 # --- timestamp thresholds ---
-GAP_FACTOR = 10              # a gap is this many times the median sample interval...
-MIN_GAP_S = 0.5              # ...and at least this long, so jitter on fast topics isn't reported
-COVERAGE_TOLERANCE_S = 5.0   # topic starts/ends this far from the log edges -> data missing
+GAP_FACTOR = 10  # a gap is this many times the median sample interval...
+MIN_GAP_S = 0.5  # ...and at least this long, so jitter on fast topics isn't reported
+COVERAGE_TOLERANCE_S = 5.0  # topic starts/ends this far from the log edges -> data missing
 MAX_TIME_BEFORE_START_S = 1.0  # samples logged slightly before start are normal
 
 # --- PX4 signal rules ---
-MAX_SPEED_MS = 100.0             # faster than any multicopter / small fixed-wing
-MAX_POSITION_JUMP_M = 50.0       # between consecutive samples without an EKF reset
+MAX_SPEED_MS = 100.0  # faster than any multicopter / small fixed-wing
+MAX_POSITION_JUMP_M = 50.0  # between consecutive samples without an EKF reset
 CELL_VOLTAGE_RANGE_V = (2.5, 4.5)  # LiPo/Li-ion cell, outside this the reading is implausible
 REMAINING_RISE_TOLERANCE = 0.05  # battery % shouldn't go up during a flight
 ARMING_STATE_ARMED = 2
@@ -120,6 +122,7 @@ def _has(df: pd.DataFrame, *columns: str) -> bool:
 # ---------------------------------------------------------------------------
 # Timestamps
 # ---------------------------------------------------------------------------
+
 
 def validate_timestamps(topics: dict[str, pd.DataFrame]) -> list[Issue]:
     """Missing data (gaps, partial coverage), repeated timestamps and wrong timestamps."""
@@ -143,17 +146,25 @@ def validate_timestamps(topics: dict[str, pd.DataFrame]) -> list[Issue]:
             issues.append(Issue(ERROR, topic, "time", f"{zero} sample(s) with timestamp 0 (not set)"))
         too_early = int((t < -MAX_TIME_BEFORE_START_S).sum()) - zero
         if too_early > 0:
-            issues.append(Issue(
-                ERROR, topic, "time",
-                f"{too_early} sample(s) more than {MAX_TIME_BEFORE_START_S:.0f} s before log start",
-            ))
+            issues.append(
+                Issue(
+                    ERROR,
+                    topic,
+                    "time",
+                    f"{too_early} sample(s) more than {MAX_TIME_BEFORE_START_S:.0f} s before log start",
+                )
+            )
         backwards = int((dt < 0).sum())
         if backwards:
             worst = int(np.argmin(dt))
-            issues.append(Issue(
-                ERROR, topic, "time",
-                f"timestamps go backwards {backwards} time(s); worst {dt[worst]:.3f} s at t={t[worst]:.2f} s",
-            ))
+            issues.append(
+                Issue(
+                    ERROR,
+                    topic,
+                    "time",
+                    f"timestamps go backwards {backwards} time(s); worst {dt[worst]:.3f} s at t={t[worst]:.2f} s",
+                )
+            )
 
         # Repeated time
         repeated = int((dt == 0).sum())
@@ -168,11 +179,15 @@ def validate_timestamps(topics: dict[str, pd.DataFrame]) -> list[Issue]:
         if len(gap_idx):
             worst = gap_idx[np.argmax(dt[gap_idx])]
             missing_s = float(dt[gap_idx].sum() - len(gap_idx) * median_dt)
-            issues.append(Issue(
-                WARNING, topic, "time",
-                f"{len(gap_idx)} gap(s) > {gap_threshold:.2f} s (median interval {median_dt:.3f} s), "
-                f"~{missing_s:.1f} s of data missing; largest {dt[worst]:.2f} s at t={t[worst]:.2f} s",
-            ))
+            issues.append(
+                Issue(
+                    WARNING,
+                    topic,
+                    "time",
+                    f"{len(gap_idx)} gap(s) > {gap_threshold:.2f} s (median interval {median_dt:.3f} s), "
+                    f"~{missing_s:.1f} s of data missing; largest {dt[worst]:.2f} s at t={t[worst]:.2f} s",
+                )
+            )
 
         # Missing data: topic doesn't cover the whole log
         late = t[0] - log_start
@@ -188,6 +203,7 @@ def validate_timestamps(topics: dict[str, pd.DataFrame]) -> list[Issue]:
 # Fields
 # ---------------------------------------------------------------------------
 
+
 def _dtype_matches(series: pd.Series, field: Field) -> bool:
     if field.kind == "float":
         return pd.api.types.is_float_dtype(series)
@@ -199,34 +215,37 @@ def validate_fields(topics: dict[str, pd.DataFrame]) -> list[Issue]:
     issues = []
     for topic, spec in FIELD_SPECS.items():
         needed_by_metrics = any(f.required for f in spec.values())
-        if topic not in topics:
+        found = list(instances(topics, topic))
+        if not found and topic not in topics:
             issues.append(Issue(ERROR if needed_by_metrics else INFO, topic, "fields", "topic not found in log"))
             continue
-        df = topics[topic]
-        if df.empty:
-            issues.append(Issue(ERROR if needed_by_metrics else INFO, topic, "fields", "topic has no samples"))
-            continue
-
-        missing_required = [name for name, f in spec.items() if f.required and name not in df.columns]
-        missing_optional = [name for name, f in spec.items() if not f.required and name not in df.columns]
-        if missing_required:
-            issues.append(Issue(ERROR, topic, "fields", f"missing required field(s): {', '.join(missing_required)}"))
-        if missing_optional:
-            # Fields get added/renamed between PX4 versions.
-            issues.append(Issue(INFO, topic, "fields", f"missing optional field(s): {', '.join(missing_optional)}"))
-
-        for name, field in spec.items():
-            if name in df.columns and not _dtype_matches(df[name], field):
-                issues.append(Issue(
-                    ERROR if field.required else WARNING, topic, "fields",
-                    f"{name}: expected {field.kind}, got {df[name].dtype}",
-                ))
+        for key, df in found or [(topic, topics[topic])]:
+            if df.empty:
+                issues.append(Issue(ERROR if needed_by_metrics else INFO, key, "fields", "topic has no samples"))
+                continue
+            missing_required = [name for name, f in spec.items() if f.required and name not in df.columns]
+            missing_optional = [name for name, f in spec.items() if not f.required and name not in df.columns]
+            if missing_required:
+                issues.append(Issue(ERROR, key, "fields", f"missing required field(s): {', '.join(missing_required)}"))
+            if missing_optional:
+                issues.append(Issue(INFO, key, "fields", f"missing optional field(s): {', '.join(missing_optional)}"))
+            for name, field in spec.items():
+                if name in df.columns and not _dtype_matches(df[name], field):
+                    issues.append(
+                        Issue(
+                            ERROR if field.required else WARNING,
+                            key,
+                            "fields",
+                            f"{name}: expected {field.kind}, got {df[name].dtype}",
+                        )
+                    )
     return issues
 
 
 # ---------------------------------------------------------------------------
 # NaN / inf / wrong values
 # ---------------------------------------------------------------------------
+
 
 def wrong_value_mask(series: pd.Series, field: Field) -> pd.Series:
     """Mask of finite values outside the field's allowed domain (unknown sentinel excluded)."""
@@ -235,6 +254,8 @@ def wrong_value_mask(series: pd.Series, field: Field) -> pd.Series:
         wrong = ~finite.isin(field.values)
     else:
         wrong = (finite < field.min) | (finite > field.max)
+        if field.kind in ("uint", "bool"):
+            wrong |= finite % 1 != 0
     if field.unknown is not None:
         wrong &= finite != field.unknown
     return wrong
@@ -249,9 +270,19 @@ def check_missing_values(topics: dict[str, pd.DataFrame]) -> list[Issue]:
     for topic, df in topics.items():
         if df.empty:
             continue
-        spec = FIELD_SPECS.get(topic, {})
+        spec = FIELD_SPECS.get(df.attrs.get("topic", topic), {})
         numeric = df.select_dtypes(include="number").drop(columns=["timestamp", "time_s"], errors="ignore")
         for column in numeric.columns:
+            if (
+                df.attrs.get("topic", topic) == "battery_status"
+                and column == "discharged_mah"
+                and "current_a" in df
+                and (df["current_a"] == -1).all()
+            ):
+                issues.append(
+                    Issue(INFO, topic, "values", "discharged_mah unavailable: current_a is unknown throughout the log")
+                )
+                continue
             values = numeric[column].astype(float)
             n = len(values)
             field = spec.get(column)
@@ -263,10 +294,14 @@ def check_missing_values(topics: dict[str, pd.DataFrame]) -> list[Issue]:
                 severity = (ERROR if nan + inf == n else WARNING) if required else INFO
                 parts = [f"{nan} NaN"] if nan else []
                 parts += [f"{inf} inf"] if inf else []
-                issues.append(Issue(
-                    severity, topic, "values",
-                    f"{column}: {' + '.join(parts)} of {n} samples ({100 * (nan + inf) / n:.0f}%)",
-                ))
+                issues.append(
+                    Issue(
+                        severity,
+                        topic,
+                        "values",
+                        f"{column}: {' + '.join(parts)} of {n} samples ({100 * (nan + inf) / n:.0f}%)",
+                    )
+                )
 
             if field is None:
                 continue
@@ -274,23 +309,32 @@ def check_missing_values(topics: dict[str, pd.DataFrame]) -> list[Issue]:
                 unknown = int((values == field.unknown).sum())
                 if unknown:
                     severity = WARNING if required and unknown == n else INFO
-                    issues.append(Issue(
-                        severity, topic, "values",
-                        f"{column}: {unknown}/{n} samples are {field.unknown:g} (PX4 'unknown')",
-                    ))
+                    issues.append(
+                        Issue(
+                            severity,
+                            topic,
+                            "values",
+                            f"{column}: {unknown}/{n} samples are {field.unknown:g} (PX4 'unknown')",
+                        )
+                    )
             wrong = int(wrong_value_mask(numeric[column], field).sum())
             if wrong:
                 allowed = sorted(field.values) if field.kind == "enum" else f"{field.min:g}..{field.max:g}"
-                issues.append(Issue(
-                    ERROR if required else WARNING, topic, "values",
-                    f"{column}: {wrong}/{n} wrong value(s), allowed {allowed}",
-                ))
+                issues.append(
+                    Issue(
+                        ERROR if required else WARNING,
+                        topic,
+                        "values",
+                        f"{column}: {wrong}/{n} wrong value(s), allowed {allowed}",
+                    )
+                )
     return issues
 
 
 # ---------------------------------------------------------------------------
 # Signal correctness (PX4 rules)
 # ---------------------------------------------------------------------------
+
 
 def _signal_local_position(df: pd.DataFrame) -> list[Issue]:
     topic = "vehicle_local_position"
@@ -301,10 +345,14 @@ def _signal_local_position(df: pd.DataFrame) -> list[Issue]:
         if _has(df, flag):
             invalid = int((df[flag] == 0).sum())
             if invalid:
-                issues.append(Issue(
-                    WARNING, topic, "signal",
-                    f"{flag} false in {invalid}/{len(df)} samples ({100 * invalid / len(df):.1f}%)",
-                ))
+                issues.append(
+                    Issue(
+                        WARNING,
+                        topic,
+                        "signal",
+                        f"{flag} false in {invalid}/{len(df)} samples ({100 * invalid / len(df):.1f}%)",
+                    )
+                )
 
     if _has(df, "vx", "vy", "vz"):
         speed = np.sqrt(df["vx"] ** 2 + df["vy"] ** 2 + df["vz"] ** 2)
@@ -326,11 +374,15 @@ def _signal_local_position(df: pd.DataFrame) -> list[Issue]:
             unexplained = int((big & ~reset).sum())
             if unexplained:
                 at = df["time_s"][big & ~reset].iloc[0]
-                issues.append(Issue(
-                    WARNING, topic, "signal",
-                    f"{unexplained} position jump(s) > {MAX_POSITION_JUMP_M:.0f} m without EKF reset "
-                    f"(first at t={at:.2f} s)",
-                ))
+                issues.append(
+                    Issue(
+                        WARNING,
+                        topic,
+                        "signal",
+                        f"{unexplained} position jump(s) > {MAX_POSITION_JUMP_M:.0f} m without EKF reset "
+                        f"(first at t={at:.2f} s)",
+                    )
+                )
     return issues
 
 
@@ -345,37 +397,53 @@ def _signal_battery(df: pd.DataFrame) -> list[Issue]:
         voltage = df["voltage_v"]
         measured = voltage[voltage > 0]
         if measured.empty:
-            issues.append(Issue(
-                WARNING, topic, "signal",
-                "voltage is 0 V in every sample (no battery on this instance; check battery_status_1)",
-            ))
+            issues.append(
+                Issue(
+                    WARNING,
+                    topic,
+                    "signal",
+                    "voltage is 0 V in every sample (no battery on this instance; check battery_status_1)",
+                )
+            )
         else:
             zero = int((voltage == 0).sum())
             if zero:
-                issues.append(Issue(INFO, topic, "signal", f"{zero} sample(s) with 0 V before the battery was measured"))
+                issues.append(
+                    Issue(INFO, topic, "signal", f"{zero} sample(s) with 0 V before the battery was measured")
+                )
             if measured.nunique() == 1 and len(measured) > 1:
-                issues.append(Issue(WARNING, topic, "signal", "voltage is constant for the whole log (simulated battery?)"))
+                issues.append(
+                    Issue(WARNING, topic, "signal", "voltage is constant for the whole log (simulated battery?)")
+                )
             if _has(df, "cell_count"):
                 cells = df.loc[measured.index, "cell_count"]
                 per_cell = (measured / cells)[cells > 0]
                 low, high = CELL_VOLTAGE_RANGE_V
                 implausible = int(((per_cell < low) | (per_cell > high)).sum())
                 if implausible:
-                    issues.append(Issue(
-                        WARNING, topic, "signal",
-                        f"{implausible} sample(s) with cell voltage outside {low}-{high} V "
-                        f"(wrong BAT_N_CELLS or voltage divider?)",
-                    ))
+                    issues.append(
+                        Issue(
+                            WARNING,
+                            topic,
+                            "signal",
+                            f"{implausible} sample(s) with cell voltage outside {low}-{high} V "
+                            f"(wrong BAT_N_CELLS or voltage divider?)",
+                        )
+                    )
 
     if _has(df, "remaining"):
         remaining = df["remaining"][df["remaining"] >= 0]
         if len(remaining):
             rise = float(remaining.max() - remaining.iloc[0])
             if rise > REMAINING_RISE_TOLERANCE:
-                issues.append(Issue(
-                    WARNING, topic, "signal",
-                    f"battery remaining rose by {100 * rise:.0f} points during the log (estimate unreliable)",
-                ))
+                issues.append(
+                    Issue(
+                        WARNING,
+                        topic,
+                        "signal",
+                        f"battery remaining rose by {100 * rise:.0f} points during the log (estimate unreliable)",
+                    )
+                )
 
     if _has(df, "discharged_mah"):
         discharged = df["discharged_mah"][df["discharged_mah"] >= 0]
@@ -407,21 +475,20 @@ def validate_signal(topics: dict[str, pd.DataFrame]) -> list[Issue]:
     """Check signal behaviour against PX4 rules for each known topic type."""
     issues = []
     for topic, check in _SIGNAL_CHECKS.items():
-        df = _present(topics, topic)
-        if df is not None:  # missing topics are reported by validate_fields
-            issues.extend(check(df))
+        for key, df in instances(topics, topic):
+            for issue in check(df):
+                issue.topic = key
+                issues.append(issue)
     return issues
 
 
 # ---------------------------------------------------------------------------
 
+
 def validate(topics: dict[str, pd.DataFrame]) -> list[Issue]:
     """Run every check and return the issues found, most severe first."""
     issues = (
-        validate_fields(topics)
-        + validate_timestamps(topics)
-        + check_missing_values(topics)
-        + validate_signal(topics)
+        validate_fields(topics) + validate_timestamps(topics) + check_missing_values(topics) + validate_signal(topics)
     )
     order = {ERROR: 0, WARNING: 1, INFO: 2}
     return sorted(issues, key=lambda i: order[i.severity])

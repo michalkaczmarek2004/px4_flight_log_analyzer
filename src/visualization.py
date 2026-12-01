@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from src.preprocessing import align_signals, calculate_altitude, calculate_horizontal_speed, quaternion_to_euler
+from src.telemetry import batteries, instances
 
 # Reference palette (validated: CVD-safe, all pairs)
 MEASURED = "#2a78d6"
@@ -49,11 +50,23 @@ def _layout(fig: go.Figure, title: str, height: int = 420) -> go.Figure:
         hoverlabel={"bgcolor": SURFACE, "font": {"color": TEXT_PRIMARY}},
     )
     fig.update_xaxes(
-        gridcolor=GRID, gridwidth=1, linecolor=BASELINE, zeroline=False, tickfont={"color": TEXT_MUTED},
-        showspikes=True, spikemode="across", spikethickness=1, spikecolor=TEXT_MUTED, spikedash="solid",
+        gridcolor=GRID,
+        gridwidth=1,
+        linecolor=BASELINE,
+        zeroline=False,
+        tickfont={"color": TEXT_MUTED},
+        showspikes=True,
+        spikemode="across",
+        spikethickness=1,
+        spikecolor=TEXT_MUTED,
+        spikedash="solid",
     )
     fig.update_yaxes(
-        gridcolor=GRID, gridwidth=1, linecolor=BASELINE, zeroline=False, tickfont={"color": TEXT_MUTED},
+        gridcolor=GRID,
+        gridwidth=1,
+        linecolor=BASELINE,
+        zeroline=False,
+        tickfont={"color": TEXT_MUTED},
     )
     return fig
 
@@ -79,7 +92,7 @@ def _downsample(df: pd.DataFrame, columns: list[str], max_points: int = MAX_POIN
     if len(df) <= max_points:
         return df
     df = df.reset_index(drop=True)
-    bucket = np.arange(len(df)) * (max_points // 2) // len(df)
+    bucket = np.arange(len(df)) * max(1, max_points // (2 * max(1, len(columns)))) // len(df)
     keep = {0, len(df) - 1}
     for column in columns:
         values = df[column].astype(float)
@@ -95,9 +108,14 @@ def _prepare(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     return _downsample(_break_gaps(df[["time_s", *columns]]), columns)
 
 
-def _line(x, y, name: str, requested: bool = False, unit: str = "", **kwargs) -> go.Scattergl:
-    return go.Scattergl(
-        x=x, y=y, name=name, mode="lines", connectgaps=False,
+def _line(x, y, name: str, requested: bool = False, unit: str = "", webgl: bool = True, **kwargs):
+    trace = go.Scattergl if webgl else go.Scatter
+    return trace(
+        x=x,
+        y=y,
+        name=name,
+        mode="lines",
+        connectgaps=False,
         line={"color": REQUESTED if requested else MEASURED, "width": 2, "dash": "dash" if requested else "solid"},
         hovertemplate=f"%{{y:.2f}} {unit}<extra>{name}</extra>",
         **kwargs,
@@ -105,6 +123,7 @@ def _line(x, y, name: str, requested: bool = False, unit: str = "", **kwargs) ->
 
 
 # ---------------------------------------------------------------------------
+
 
 def plot_altitude(local_pos: pd.DataFrame, setpoint: pd.DataFrame | None = None) -> go.Figure:
     """Local height H = -z over time, with the height setpoint if available."""
@@ -126,10 +145,17 @@ def plot_velocity(local_pos: pd.DataFrame) -> go.Figure:
         vertical_speed_ms=-local_pos["vz"],
     )
     data = _prepare(data, ["horizontal_speed_ms", "vertical_speed_ms"])
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
-                        subplot_titles=("Horizontal speed", "Vertical speed (up +)"))
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.12,
+        subplot_titles=("Horizontal speed", "Vertical speed (up +)"),
+    )
     fig.add_trace(_line(data["time_s"], data["horizontal_speed_ms"], "Horizontal", unit="m/s"), row=1, col=1)
-    fig.add_trace(_line(data["time_s"], data["vertical_speed_ms"], "Vertical", unit="m/s", showlegend=False), row=2, col=1)
+    fig.add_trace(
+        _line(data["time_s"], data["vertical_speed_ms"], "Vertical", unit="m/s", showlegend=False), row=2, col=1
+    )
     fig.update_yaxes(title="m/s")
     fig.update_xaxes(title="Time (s)", row=2, col=1)
     fig.update_layout(showlegend=False)
@@ -139,28 +165,53 @@ def plot_velocity(local_pos: pd.DataFrame) -> go.Figure:
 def plot_position(local_pos: pd.DataFrame, setpoint: pd.DataFrame | None = None) -> go.Figure:
     """Local XY trajectory, top-down: east (y) on the horizontal axis, north (x) vertical."""
     data = _prepare(local_pos, ["x", "y"])
-    fig = go.Figure(go.Scattergl(
-        x=data["y"], y=data["x"], name="Measured", mode="lines", connectgaps=False,
-        line={"color": MEASURED, "width": 2},
-        customdata=data["time_s"],
-        hovertemplate="t=%{customdata:.1f} s<br>E %{x:.2f} m, N %{y:.2f} m<extra>Measured</extra>",
-    ))
+    fig = go.Figure(
+        go.Scattergl(
+            x=data["y"],
+            y=data["x"],
+            name="Measured",
+            mode="lines",
+            connectgaps=False,
+            line={"color": MEASURED, "width": 2},
+            customdata=data["time_s"],
+            hovertemplate="t=%{customdata:.1f} s<br>E %{x:.2f} m, N %{y:.2f} m<extra>Measured</extra>",
+        )
+    )
     if setpoint is not None and {"x", "y"} <= set(setpoint.columns) and setpoint["x"].notna().any():
         sp = _prepare(setpoint, ["x", "y"])
-        fig.add_trace(go.Scattergl(
-            x=sp["y"], y=sp["x"], name="Setpoint", mode="lines", connectgaps=False,
-            line={"color": REQUESTED, "width": 2, "dash": "dash"},
-            customdata=sp["time_s"],
-            hovertemplate="t=%{customdata:.1f} s<br>E %{x:.2f} m, N %{y:.2f} m<extra>Setpoint</extra>",
-        ))
+        fig.add_trace(
+            go.Scattergl(
+                x=sp["y"],
+                y=sp["x"],
+                name="Setpoint",
+                mode="lines",
+                connectgaps=False,
+                line={"color": REQUESTED, "width": 2, "dash": "dash"},
+                customdata=sp["time_s"],
+                hovertemplate="t=%{customdata:.1f} s<br>E %{x:.2f} m, N %{y:.2f} m<extra>Setpoint</extra>",
+            )
+        )
     valid = local_pos[["x", "y"]].dropna()
     if len(valid):
         ends = valid.iloc[[0, -1]]
-        fig.add_trace(go.Scatter(
-            x=ends["y"], y=ends["x"], mode="markers+text", text=["start", "end"], textposition="top center",
-            marker={"size": 9, "color": MEASURED, "symbol": ["circle", "square"], "line": {"color": SURFACE, "width": 2}},
-            textfont={"color": TEXT_SECONDARY}, showlegend=False, hoverinfo="skip",
-        ))
+        fig.add_trace(
+            go.Scatter(
+                x=ends["y"],
+                y=ends["x"],
+                mode="markers+text",
+                text=["start", "end"],
+                textposition="top center",
+                marker={
+                    "size": 9,
+                    "color": MEASURED,
+                    "symbol": ["circle", "square"],
+                    "line": {"color": SURFACE, "width": 2},
+                },
+                textfont={"color": TEXT_SECONDARY},
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
     fig.update_xaxes(title="East (m)", showspikes=False)
     fig.update_yaxes(title="North (m)", scaleanchor="x", scaleratio=1)
     _layout(fig, "Local trajectory (top-down)", height=560)
@@ -171,10 +222,12 @@ def plot_position(local_pos: pd.DataFrame, setpoint: pd.DataFrame | None = None)
 def plot_battery(battery: pd.DataFrame) -> go.Figure:
     """Battery voltage and remaining charge in two panels."""
     battery = battery[battery["voltage_v"] > 0]  # before the first measurement
-    data = battery.assign(remaining_pct=battery["remaining"].where(battery["remaining"] >= 0) * 100)
+    remaining = battery.get("remaining", pd.Series(np.nan, index=battery.index))
+    data = battery.assign(remaining_pct=remaining.where(remaining >= 0) * 100)
     data = _prepare(data, ["voltage_v", "remaining_pct"])
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
-                        subplot_titles=("Voltage", "Remaining charge"))
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12, subplot_titles=("Voltage", "Remaining charge")
+    )
     fig.add_trace(_line(data["time_s"], data["voltage_v"], "Voltage", unit="V"), row=1, col=1)
     fig.add_trace(_line(data["time_s"], data["remaining_pct"], "Remaining", unit="%"), row=2, col=1)
     fig.update_yaxes(title="V", row=1, col=1)
@@ -189,12 +242,14 @@ def _attitude_setpoint_euler(setpoint: pd.DataFrame) -> pd.DataFrame | None:
     if all(f"q_d[{i}]" in setpoint for i in range(4)) and setpoint["q_d[0]"].notna().any():
         return quaternion_to_euler(setpoint, "q_d")
     if {"roll_body", "pitch_body", "yaw_body"} <= set(setpoint.columns):
-        return pd.DataFrame({
-            "time_s": setpoint["time_s"],
-            "roll_deg": np.degrees(setpoint["roll_body"]),
-            "pitch_deg": np.degrees(setpoint["pitch_body"]),
-            "yaw_deg": np.degrees(setpoint["yaw_body"]),
-        })
+        return pd.DataFrame(
+            {
+                "time_s": setpoint["time_s"],
+                "roll_deg": np.degrees(setpoint["roll_body"]),
+                "pitch_deg": np.degrees(setpoint["pitch_body"]),
+                "yaw_deg": np.degrees(setpoint["yaw_body"]),
+            }
+        )
     return None
 
 
@@ -206,15 +261,30 @@ def plot_attitude(attitude: pd.DataFrame, setpoint: pd.DataFrame | None = None) 
     if requested is not None:
         requested = _prepare(requested, angles)
 
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08,
-                        subplot_titles=("Roll", "Pitch", "Yaw"))
+    fig = make_subplots(
+        rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08, subplot_titles=("Roll", "Pitch", "Yaw")
+    )
     for row, angle in enumerate(angles, start=1):
         first = row == 1
-        fig.add_trace(_line(measured["time_s"], measured[angle], "Measured", unit="°", showlegend=first,
-                            legendgroup="measured"), row=row, col=1)
+        fig.add_trace(
+            _line(measured["time_s"], measured[angle], "Measured", unit="°", showlegend=first, legendgroup="measured"),
+            row=row,
+            col=1,
+        )
         if requested is not None:
-            fig.add_trace(_line(requested["time_s"], requested[angle], "Setpoint", requested=True, unit="°",
-                                showlegend=first, legendgroup="setpoint"), row=row, col=1)
+            fig.add_trace(
+                _line(
+                    requested["time_s"],
+                    requested[angle],
+                    "Setpoint",
+                    requested=True,
+                    unit="°",
+                    showlegend=first,
+                    legendgroup="setpoint",
+                ),
+                row=row,
+                col=1,
+            )
         fig.update_yaxes(title="deg", row=row, col=1)
     fig.update_yaxes(range=[-180, 180], tickvals=[-180, -90, 0, 90, 180], row=3, col=1)
     fig.update_xaxes(title="Time (s)", row=3, col=1)
@@ -232,11 +302,14 @@ def plot_tracking_error(setpoint: pd.DataFrame, local_pos: pd.DataFrame) -> go.F
 
     def rmse(s: pd.Series) -> str:
         s = s.dropna()
-        return f"{np.sqrt(np.mean(s ** 2)):.2f} m" if len(s) else "n/a"
+        return f"{np.sqrt(np.mean(s**2)):.2f} m" if len(s) else "n/a"
 
     data = _prepare(aligned, ["horizontal_error_m", "vertical_error_m"])
     fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.12,
         subplot_titles=(
             f"Horizontal error · RMSE {rmse(aligned['horizontal_error_m'])}",
             f"Vertical error (above setpoint +) · RMSE {rmse(aligned['vertical_error_m'])}",
@@ -255,9 +328,37 @@ def plot_tracking_error(setpoint: pd.DataFrame, local_pos: pd.DataFrame) -> go.F
 
 # Topics the plots use; pass to parser.load_topics together with metrics.REQUIRED_TOPICS.
 PLOT_TOPICS = [
-    "vehicle_local_position", "vehicle_local_position_setpoint", "battery_status",
-    "vehicle_attitude", "vehicle_attitude_setpoint",
+    "vehicle_local_position",
+    "vehicle_local_position_setpoint",
+    "battery_status",
+    "vehicle_attitude",
+    "vehicle_attitude_setpoint",
+    "sensor_gps",
+    "vehicle_gps_position",
+    "vehicle_imu_status",
+    "control_allocator_status",
 ]
+
+
+def plot_diagnostic_fields(df: pd.DataFrame, title: str, fields: list[tuple[str, str]]) -> go.Figure:
+    """One panel per field, so receiver states, counts and physical units never share an axis."""
+    columns = [field for field, _ in fields]
+    data = _prepare(df, columns)
+    fig = make_subplots(
+        rows=len(fields),
+        cols=1,
+        shared_xaxes=True,
+        subplot_titles=columns,
+        vertical_spacing=min(0.10, 0.30 / len(fields)),
+    )
+    for row, (field, unit) in enumerate(fields, 1):
+        # SVG avoids exhausting browser WebGL contexts in reports with many sensor instances.
+        fig.add_trace(
+            _line(data["time_s"], data[field], field, unit=unit, webgl=False, showlegend=False), row=row, col=1
+        )
+        fig.update_yaxes(title=unit, row=row, col=1)
+    fig.update_xaxes(title="Time (s)", row=len(fields), col=1)
+    return _layout(fig, title, height=220 * len(fields) + 100)
 
 
 def create_figures(topics: dict[str, pd.DataFrame]) -> dict[str, go.Figure]:
@@ -269,20 +370,60 @@ def create_figures(topics: dict[str, pd.DataFrame]) -> dict[str, go.Figure]:
 
     local_pos = get("vehicle_local_position")
     setpoint = get("vehicle_local_position_setpoint")
-    battery = get("battery_status")
     attitude = get("vehicle_attitude")
 
     figures: dict[str, go.Figure] = {}
     if local_pos is not None:
-        figures["altitude"] = plot_altitude(local_pos, setpoint)
-        figures["velocity"] = plot_velocity(local_pos)
-        figures["position"] = plot_position(local_pos, setpoint)
-        if setpoint is not None and setpoint[["x", "y", "z"]].notna().any().any():
+        if "z" in local_pos:
+            figures["altitude"] = plot_altitude(local_pos, setpoint)
+        if {"vx", "vy", "vz"} <= set(local_pos):
+            figures["velocity"] = plot_velocity(local_pos)
+        if {"x", "y"} <= set(local_pos):
+            figures["position"] = plot_position(local_pos, setpoint)
+        if (
+            setpoint is not None
+            and {"x", "y", "z"} <= set(setpoint) & set(local_pos)
+            and setpoint[["x", "y", "z"]].notna().any().any()
+        ):
             figures["tracking_error"] = plot_tracking_error(setpoint, local_pos)
-    if battery is not None and (battery["voltage_v"] > 0).any():
-        figures["battery"] = plot_battery(battery)
-    if attitude is not None:
+    for i, (key, battery) in enumerate(batteries(topics)):
+        chart = "battery" if i == 0 else f"battery_{key}"
+        figures[chart] = plot_battery(battery)
+        figures[chart].update_layout(title_text=f"Battery · {key}", meta={"topic": key})
+    if attitude is not None and {f"q[{i}]" for i in range(4)} <= set(attitude):
         figures["attitude"] = plot_attitude(attitude, get("vehicle_attitude_setpoint"))
+    diagnostics = {
+        "sensor_gps": (
+            "gps_quality",
+            [
+                ("fix_type", "state"),
+                ("satellites_used", "count"),
+                ("eph", "m"),
+                ("jamming_state", "state"),
+                ("spoofing_state", "state"),
+            ],
+        ),
+        "vehicle_imu_status": (
+            "imu_health",
+            [("accel_vibration_metric", "m/s² (PX4 ≥1.13)")]
+            + [(f"accel_clipping[{i}]", "cumulative count") for i in range(3)],
+        ),
+        "control_allocator_status": (
+            "control_allocation",
+            [("thrust_setpoint_achieved", "boolean"), ("torque_setpoint_achieved", "boolean")],
+        ),
+    }
+    if not list(instances(topics, "sensor_gps")):
+        diagnostics["vehicle_gps_position"] = diagnostics.pop("sensor_gps")
+    for topic, (detector, fields) in diagnostics.items():
+        for key, df in instances(topics, topic):
+            present = [(field, unit) for field, unit in fields if field in df and df[field].notna().any()]
+            if present:
+                chart = f"{detector}_{key}"
+                figures[chart] = plot_diagnostic_fields(df, key, present)
+                figures[chart].update_layout(
+                    meta={"topic": key, "detector": detector, "fields": [f for f, _ in present]}
+                )
     return figures
 
 
@@ -298,6 +439,13 @@ _CHARTS_BY_DETECTOR = {
     "estimator_resets": ["altitude", "tracking_error"],
     "estimator_quality": ["altitude", "tracking_error"],
     "flight_events": ["altitude", "velocity", "attitude"],
+    "gps_quality": ["altitude", "tracking_error"],
+    "imu_health": ["attitude"],
+    "control_allocation": ["attitude", "altitude"],
+    "estimator_switches": ["altitude", "tracking_error"],
+    "link_loss": ["altitude"],
+    "log_ending": ["altitude"],
+    "rate_tracking": ["attitude"],
 }
 _CHARTS_BY_TOPIC = {
     "vehicle_local_position": ["altitude", "velocity", "tracking_error"],
@@ -307,7 +455,7 @@ _CHARTS_BY_TOPIC = {
 
 
 def _charts_for(anomaly) -> list[str]:
-    if anomaly.detector == "sampling_gaps":
+    if anomaly.detector in ("sampling_gaps", "invalid_telemetry"):
         topics = anomaly.evidence.get("topics", [anomaly.topic])
         return sorted({chart for topic in topics for chart in _CHARTS_BY_TOPIC.get(topic, [])})
     return _CHARTS_BY_DETECTOR.get(anomaly.detector, [])
@@ -327,26 +475,55 @@ def highlight_anomalies(figures: dict[str, go.Figure], anomalies: list) -> dict[
             continue
         if anomaly.topic == "logged_messages":  # text messages are listed in the report, not drawn
             continue
-        for chart in _charts_for(anomaly):
+        charts = set(_charts_for(anomaly))
+        if anomaly.detector == "battery":
+            charts = {key for key, fig in figures.items() if (fig.layout.meta or {}).get("topic") == anomaly.topic}
+            if not charts and "battery" in figures and (not anomaly.topic or not figures["battery"].layout.meta):
+                charts = {"battery"}  # manually constructed figures
+        charts.update(key for key, fig in figures.items() if (fig.layout.meta or {}).get("topic") == anomaly.topic)
+        for chart in sorted(charts):
             fig = figures.get(chart)
             if fig is None:
                 continue
             rows = {"row": "all", "col": 1} if fig._has_subplots() else {}
+            if chart == "tracking_error" and anomaly.detector in ("altitude_tracking", "position_tracking"):
+                rows = {"row": 2 if anomaly.detector == "altitude_tracking" else 1, "col": 1}
+            fields = (fig.layout.meta or {}).get("fields", [])
+            field = anomaly.evidence.get("field")
+            if field in fields:
+                rows = {"row": fields.index(field) + 1, "col": 1}
             if anomaly.end_s is not None and anomaly.end_s > anomaly.start_s:
-                fig.add_vrect(x0=anomaly.start_s, x1=anomaly.end_s, fillcolor=color, opacity=0.18,
-                              line_width=0, layer="below", **rows)
+                fig.add_vrect(
+                    x0=anomaly.start_s,
+                    x1=anomaly.end_s,
+                    fillcolor="#fab219",
+                    opacity=0.18,
+                    line_width=0,
+                    layer="below",
+                    **rows,
+                )
             else:
-                fig.add_vline(x=anomaly.start_s, line={"color": color, "width": 1.5, "dash": "dot"}, **rows)
+                fig.add_vline(x=anomaly.start_s, line={"color": "#fab219", "width": 1.5, "dash": "dot"}, **rows)
             # One label per check per chart; the report's table has every event.
             if (chart, anomaly.detector) not in labelled:
                 labelled.add((chart, anomaly.detector))
                 # Stagger labels in three rows so nearby events don't overlap.
                 n = label_count.get(chart, 0)
                 label_count[chart] = n + 1
+                label_row = rows.get("row", 1)
+                axis_suffix = str(label_row) if isinstance(label_row, int) and label_row > 1 else ""
                 fig.add_annotation(
-                    x=anomaly.start_s, y=1 - 0.09 * (n % 3), xref="x", yref="y domain", xanchor="left", yanchor="top",
+                    x=anomaly.start_s,
+                    y=1 - 0.09 * (n % 3),
+                    xref=f"x{axis_suffix}",
+                    yref=f"y{axis_suffix} domain",
+                    xanchor="left",
+                    yanchor="top",
                     text=f"{'▲' if anomaly.severity == 'critical' else '●'} {anomaly.title}",
-                    showarrow=False, font={"size": 10, "color": TEXT_SECONDARY},
-                    bgcolor="rgba(252,252,251,0.85)", bordercolor=color, borderwidth=1,
+                    showarrow=False,
+                    font={"size": 10, "color": TEXT_SECONDARY},
+                    bgcolor="rgba(252,252,251,0.85)",
+                    bordercolor="#fab219",
+                    borderwidth=1,
                 )
     return figures

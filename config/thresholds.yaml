@@ -1,0 +1,94 @@
+# Anomaly detection thresholds for src/anomalies.py.
+# Missing keys use src/configuration.py defaults. Unknown keys and invalid values are rejected.
+# Times in seconds, distances in metres, speeds in m/s, voltages in volts.
+
+general:
+  max_events_per_detector: 50   # keep the most severe events, summarize the rest
+  evaluate_in_flight_only: true # tracking/estimator checks only while armed and not landed
+
+# Red boxes = outstanding data only. Per signal, the normal band is the in-flight
+# normal_percentiles of this log; it is widened by tolerance_fraction x band width
+# (with a per-signal minimum width) and capped by configured limits x (1 + tolerance).
+# The tolerance is an analyzer choice, not a universal PX4 specification.
+expected_ranges:
+  tolerance_fraction: 0.15
+  normal_percentiles: [2.5, 97.5]   # what counts as "normal" within the flight
+  min_duration_s: 1.0
+  smoothing_window_s: 0.3
+  min_samples: 3
+
+sampling_gaps:
+  # Periodic topics only; event-driven topics (setpoints, vehicle_command, ...) have gaps by design.
+  topics: [vehicle_local_position, vehicle_attitude, battery_status, vehicle_status, sensor_combined, estimator_status]
+  gap_factor: 10        # gap = interval > gap_factor x median interval ...
+  min_gap_s: 0.5        # ... and longer than this
+  critical_gap_s: 2.0
+
+invalid_telemetry:
+  critical_fraction: 0.10   # invalid samples / all samples of a topic above this -> critical
+
+logging_dropouts:
+  warning_duration_s: 0.2   # a single dropout this long or longer -> warning (shorter -> info)
+  total_warning_s: 1.0      # sum of all dropouts above this -> warning
+
+battery:
+  low_cell_voltage_warning_v: 3.3     # under load
+  low_cell_voltage_critical_v: 3.0
+  low_cell_voltage_min_duration_s: 2.0
+  sudden_drop_per_cell_v: 0.3         # voltage fall per cell within sudden_drop_window_s
+  sudden_drop_window_s: 2.0
+  smoothing_window_s: 0.5             # rolling median before drop detection, removes single-sample spikes
+  plausible_cell_voltage_v: [2.5, 4.5]  # outside this, cell_count is assumed wrong and per-cell checks are skipped
+
+altitude_tracking:
+  warning_error_m: 1.0
+  critical_error_m: 3.0
+  min_duration_s: 2.0
+
+position_tracking:
+  warning_error_m: 2.0
+  critical_error_m: 5.0
+  min_duration_s: 2.0
+
+estimator_resets:
+  xy_jump_warning_m: 1.0
+  z_jump_warning_m: 0.5
+  vxy_jump_warning_ms: 1.0
+  vz_jump_warning_ms: 0.5
+  heading_jump_warning_deg: 10.0
+
+estimator_quality:
+  eph_warning_m: 5.0         # PX4 default COM_POS_FS_EPH is 5 m
+  epv_warning_m: 10.0
+  test_ratio_warning: 1.0    # innovation test ratio > 1 means the measurement was rejected
+  min_duration_s: 2.0
+
+flight_events:
+  report_mode_changes: true
+  message_levels: [WARNING, ERROR, CRITICAL, ALERT, EMERGENCY]
+
+# Heuristic thresholds: adapt to the vehicle and mission; these are not PX4 safety limits.
+gps_quality:
+  min_satellites: 6
+  eph_warning_m: 5.0
+  min_duration_s: 1.0
+  # Receiver jamming/spoofing states 2/3 are reported directly, without a generic raw-indicator threshold.
+
+imu_health:
+  accel_vibration_warning_ms2: 4.9  # only PX4 >= 1.13; earlier firmware used different units
+  min_duration_s: 1.0
+  # Clipping uses counter increments, not the cumulative value at log start.
+
+control_allocation:
+  min_duration_s: 1.0
+
+link_loss:
+  min_duration_s: 1.0
+
+log_ending:
+  max_state_age_s: 2.0  # both armed and landed state must be recent
+
+rate_tracking:
+  warning_error_deg_s: 30.0
+  critical_error_deg_s: 90.0
+  min_duration_s: 1.0
